@@ -114,7 +114,10 @@ async def async_get_network_map(
     seen: set[str] = set()
     out_nodes: list[dict[str, Any]] = []
     raw_links: list[dict[str, Any]] = []
-    for nodes, links in good:
+    for topic, result in zip(topics, results):
+        if isinstance(result, BaseException):
+            continue
+        nodes, links = result
         for node in nodes:
             if node["ieeeAddr"] in seen:
                 continue
@@ -125,6 +128,11 @@ async def async_get_network_map(
                     "friendly_name": node.get("friendlyName", node["ieeeAddr"]),
                     "device_id": ieee_to_device_id.get(node["ieeeAddr"]),
                     "type": node.get("type"),
+                    # Fork: kept for the link store (links/z2m.py), which keys
+                    # Zigbee nodes by NWK like the ZHA provider does. NWK is only
+                    # unique within one instance, hence the base topic.
+                    "nwk": node.get("networkAddress"),
+                    "base_topic": topic,
                 }
             )
         raw_links.extend(links)
