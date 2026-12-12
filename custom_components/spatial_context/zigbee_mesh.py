@@ -37,6 +37,10 @@ class _ZigbeeMeshCache:
 
     mesh: dict[str, Any] | None = None
     fetched_at: float | None = None  # time.time() epoch seconds
+    # Fork: the last Zigbee2MQTT scan per instance, for the link store
+    # (see `get_cached_instances`). Kept apart from `mesh` so the panel's
+    # payload doesn't carry every node and link twice.
+    instances: dict[str, Any] | None = None
 
 
 def _cache(hass: HomeAssistant) -> _ZigbeeMeshCache:
@@ -51,6 +55,16 @@ def get_cached_network_map(hass: HomeAssistant) -> dict[str, Any] | None:
     if cache.mesh is None:
         return None
     return {**cache.mesh, "fetched_at": cache.fetched_at}
+
+
+def get_cached_instances(hass: HomeAssistant) -> dict[str, Any] | None:
+    """Fork: the last Zigbee2MQTT scan split per instance (base topic), or
+    None. {"instances": {topic: {"nodes": [... "nwk"], "links": [...]}},
+    "base_topics": [scanned], "failed_topics": [...], "fetched_at"}."""
+    cache = _cache(hass)
+    if cache.instances is None:
+        return None
+    return {**cache.instances, "fetched_at": cache.fetched_at}
 
 
 async def async_get_network_map(
@@ -80,6 +94,7 @@ async def async_get_network_map(
             hass, force_refresh, settings["zigbee_timeout_seconds"], _merge_links
         )
         cache.mesh = mesh
+        cache.instances = None  # fork: no Zigbee2MQTT instances on ZHA
         cache.fetched_at = time.time()
         return {**cache.mesh, "fetched_at": cache.fetched_at}
 
@@ -111,42 +126,61 @@ async def async_get_network_map(
             )
 
     ieee_to_device_id = _build_ieee_to_device_id_map(hass)
+
+    def _node(node: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ieee": node["ieeeAddr"],
+            "friendly_name": node.get("friendlyName", node["ieeeAddr"]),
+            "device_id": ieee_to_device_id.get(node["ieeeAddr"]),
+            "type": node.get("type"),
+        }
+
+    def _with_devices(links: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                **link,
+                "source_device_id": ieee_to_device_id.get(link["source_ieee"]),
+                "target_device_id": ieee_to_device_id.get(link["target_ieee"]),
+            }
+            for link in _merge_links(links)
+        ]
+
     seen: set[str] = set()
     out_nodes: list[dict[str, Any]] = []
     raw_links: list[dict[str, Any]] = []
+    # Fork: each instance's own nodes (with NWK) and links, for the link store
+    # (links/z2m.py), which keys Zigbee nodes by NWK like the ZHA provider.
+    # NWK is only unique within one instance, and a device can still sit in
+    # two instances' databases, so this is kept per instance rather than
+    # derived from the merged lists below.
+    instances: dict[str, dict[str, Any]] = {}
     for topic, result in zip(topics, results):
         if isinstance(result, BaseException):
             continue
         nodes, links = result
+        # Reporter LQI scales are fitted per instance here and across all
+        # instances for the panel's merged list, so with several instances
+        # `lqi` can differ slightly between the two. Accepted: one instance's
+        # devices only ever measure each other.
+        instances[topic] = {
+            "nodes": [{**_node(n), "nwk": n.get("networkAddress")} for n in nodes],
+            "links": _with_devices(links),
+        }
         for node in nodes:
             if node["ieeeAddr"] in seen:
                 continue
             seen.add(node["ieeeAddr"])
-            out_nodes.append(
-                {
-                    "ieee": node["ieeeAddr"],
-                    "friendly_name": node.get("friendlyName", node["ieeeAddr"]),
-                    "device_id": ieee_to_device_id.get(node["ieeeAddr"]),
-                    "type": node.get("type"),
-                    # Fork: kept for the link store (links/z2m.py), which keys
-                    # Zigbee nodes by NWK like the ZHA provider does. NWK is only
-                    # unique within one instance, hence the base topic.
-                    "nwk": node.get("networkAddress"),
-                    "base_topic": topic,
-                }
-            )
+            out_nodes.append(_node(node))
         raw_links.extend(links)
 
-    out_links = [
-        {
-            **link,
-            "source_device_id": ieee_to_device_id.get(link["source_ieee"]),
-            "target_device_id": ieee_to_device_id.get(link["target_ieee"]),
-        }
-        for link in _merge_links(raw_links)
-    ]
+    out_links = _with_devices(raw_links)
 
     cache.mesh = {"nodes": out_nodes, "links": out_links}
+    cache.instances = {
+        "instances": instances,
+        "base_topics": topics,
+        "failed_topics": [t for t in topics if t not in instances],
+    }
     cache.fetched_at = time.time()
     return {**cache.mesh, "fetched_at": cache.fetched_at}
 

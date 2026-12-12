@@ -385,7 +385,10 @@ _SETTINGS_SCHEMA = {
     vol.Optional("thread_border_router_device_id", default=None): vol.Any(
         None, str
     ),
-    vol.Optional("zigbee_base_topics", default=lambda: ["zigbee2mqtt"]): vol.All(
+    # Fork: no default (unlike upstream), for the same reason as the
+    # switches below: a panel cached from before beta.6 doesn't send it, and
+    # the merge-save would otherwise reset a list of several instances.
+    vol.Optional("zigbee_base_topics"): vol.All(
         [vol.All(str, vol.Length(min=1, max=128))], vol.Length(min=1, max=8)
     ),
     vol.Optional("auto_save", default=True): bool,

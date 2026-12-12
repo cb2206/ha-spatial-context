@@ -279,5 +279,22 @@ class SaveLimitsTest(unittest.TestCase):
             )
 
 
+    def test_zigbee_base_topics_kept_when_left_out(self) -> None:
+        message = {
+            "type": "spatial_context/save_settings",
+            "unit_system": "metric",
+            "zigbee_timeout_seconds": 180,
+        }
+        # Fork: a panel from before beta.6 does not send the topics; the
+        # merge-save then keeps the stored list instead of resetting it.
+        self.assertNotIn("zigbee_base_topics", self.api.ws_save_settings.schema(message))
+        topics = ["zigbee2mqtt", "zigbee2mqtt_keller"]
+        self.assertEqual(
+            self.api.ws_save_settings.schema({**message, "zigbee_base_topics": topics})[
+                "zigbee_base_topics"
+            ],
+            topics,
+        )
+
 if __name__ == "__main__":
     unittest.main()

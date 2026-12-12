@@ -270,5 +270,38 @@ class ZigbeeBaseTopicsTest(unittest.TestCase):
             {n["ieee"]: n["device_id"] for n in mesh["nodes"]}, {"a": "dev-a", "b": None}
         )
 
+    def test_fork_keeps_each_instance_for_the_link_store(self) -> None:
+        # Fork contract with links/z2m.py: per-instance nodes with NWK and
+        # links, the scanned and failed topics, and none of it in the
+        # panel's payload.
+        zigbee_mesh, _ = _setup()
+        settings = {"zigbee_timeout_seconds": 30, "zigbee_base_topics": ["z1", "z2"]}
+        zigbee_mesh.async_get_settings = mock.AsyncMock(return_value=settings)
+        zigbee_mesh._uses_zha = lambda hass: False
+        zigbee_mesh._build_ieee_to_device_id_map = lambda hass: {"a": "dev-a"}
+        cache = zigbee_mesh._ZigbeeMeshCache()
+        zigbee_mesh._cache = lambda hass: cache
+
+        async def fetch(hass, topic, timeout):
+            if topic == "z2":
+                raise asyncio.TimeoutError()
+            nodes = [
+                {"ieeeAddr": "c", "networkAddress": 0, "type": "Coordinator"},
+                {"ieeeAddr": "a", "networkAddress": 4660, "type": "Router"},
+            ]
+            links = [{"sourceIeeeAddr": "a", "targetIeeeAddr": "c", "linkquality": 120}]
+            return nodes, links
+
+        zigbee_mesh._fetch_instance = fetch
+        mesh = asyncio.run(zigbee_mesh.async_get_network_map(None, True))
+        self.assertNotIn("instances", mesh)
+        scan = zigbee_mesh.get_cached_instances(None)
+        self.assertEqual(scan["base_topics"], ["z1", "z2"])
+        self.assertEqual(scan["failed_topics"], ["z2"])
+        z1 = scan["instances"]["z1"]
+        self.assertEqual({n["ieee"]: n["nwk"] for n in z1["nodes"]}, {"c": 0, "a": 4660})
+        self.assertEqual(len(z1["links"]), 1)
+        self.assertEqual(z1["links"][0]["source_device_id"], "dev-a")
+
 if __name__ == "__main__":
     unittest.main()

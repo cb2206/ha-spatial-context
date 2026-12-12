@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -306,8 +307,18 @@ class Z2mProviderTest(unittest.TestCase):
     def setUp(self) -> None:
         self.m = links_harness.load()
 
+    @staticmethod
+    def _scan(instances, failed=(), topics=None, fetched_at=0):
+        topics = list(topics or [*instances, *failed])
+        return {
+            "instances": instances,
+            "base_topics": topics,
+            "failed_topics": list(failed),
+            "fetched_at": fetched_at,
+        }
+
     def test_cached_map_becomes_snapshot(self) -> None:
-        mesh = {
+        instance = {
             "nodes": [
                 {"ieee": "0xa", "friendly_name": "Coord", "device_id": "d-a", "type": "Coordinator", "nwk": 0},
                 {"ieee": "0xb", "friendly_name": "Plug", "device_id": "d-b", "type": "Router", "nwk": 20211},
@@ -316,62 +327,231 @@ class Z2mProviderTest(unittest.TestCase):
                 {"source_ieee": "0xb", "target_ieee": "0xa", "lqi": 90, "lqi_readings": [150, 90], "parent_child": False},
                 {"source_ieee": "0xb", "target_ieee": "0xc", "lqi": 0, "lqi_readings": [], "parent_child": True},
             ],
-            "fetched_at": 0,
         }
-        snap = self.m.z2m.build_snapshot(mesh)
+        [snap] = self.m.z2m.build_snapshots(self._scan({"zigbee2mqtt": instance}))
         self.assertEqual(snap.captured_at, "1970-01-01T00:00:00+00:00")
+        self.assertEqual(snap.network, "zigbee2mqtt")
         keys = {n.key for n in snap.nodes}
         self.assertEqual(keys, {"0x0000", "0x4EF3", "0xc"})
         first, second = snap.links
         self.assertEqual((first.source, first.target), ("0x4EF3", "0x0000"))
         self.assertEqual((first.metrics.lqi, first.metrics.lqi_norm), (150, 90.0))
         self.assertIsNone(second.metrics.lqi_norm)
+        # No end device on either end: direction unknown.
         self.assertEqual(second.attrs["relationship"], "parent_child")
-        self.assertEqual(snap.network, "zigbee2mqtt")
+        self.assertEqual(snap.errors, [])
+
+    def test_end_device_parent_gets_a_direction(self) -> None:
+        instance = {
+            "nodes": [
+                {"ieee": "0xr", "type": "Router", "nwk": 1},
+                {"ieee": "0xe", "type": "EndDevice", "nwk": 2},
+            ],
+            "links": [{"source_ieee": "0xr", "target_ieee": "0xe", "lqi": 80, "lqi_readings": [80], "parent_child": True}],
+        }
+        [snap] = self.m.z2m.build_snapshots(self._scan({"z": instance}))
+        [link] = snap.links
+        # Child -> parent, "target is the parent", as spatial/rf.py reads it.
+        self.assertEqual((link.source, link.target, link.attrs["relationship"]), ("0x0002", "0x0001", "parent"))
+        rf = importlib.import_module(f"{links_harness.PACKAGE}.spatial.rf")
+        [obs] = rf.aggregate_pairs([snap])
+        self.assertEqual(obs.parent, "0x0001")
 
     def test_one_snapshot_per_instance(self) -> None:
         # Two Zigbee2MQTT instances (#82): both coordinators are NWK 0x0000,
         # so one shared snapshot would fold them into a single node.
-        mesh = {
+        main = {
             "nodes": [
-                {"ieee": "0xa", "type": "Coordinator", "nwk": 0, "base_topic": "zigbee2mqtt"},
-                {"ieee": "0xb", "type": "Router", "nwk": 5, "base_topic": "zigbee2mqtt"},
-                {"ieee": "0xc", "type": "Coordinator", "nwk": 0, "base_topic": "zigbee2mqtt_keller"},
-                {"ieee": "0xd", "type": "Router", "nwk": 5, "base_topic": "zigbee2mqtt_keller"},
+                {"ieee": "0xa", "type": "Coordinator", "nwk": 0},
+                {"ieee": "0xb", "type": "Router", "nwk": 5},
+            ],
+            "links": [{"source_ieee": "0xb", "target_ieee": "0xa", "lqi": 90, "lqi_readings": [90]}],
+        }
+        keller = {
+            "nodes": [
+                {"ieee": "0xc", "type": "Coordinator", "nwk": 0},
+                {"ieee": "0xd", "type": "Router", "nwk": 5},
+                # Moved here from main but still in main's database too.
+                {"ieee": "0xb", "type": "Router", "nwk": 9, "device_id": "d-b"},
             ],
             "links": [
-                {"source_ieee": "0xb", "target_ieee": "0xa", "lqi": 90, "lqi_readings": [90]},
                 {"source_ieee": "0xd", "target_ieee": "0xc", "lqi": 40, "lqi_readings": [40]},
-                # Target unknown to the map: the known source names the instance.
-                {"source_ieee": "0xd", "target_ieee": "0xe", "lqi": 10, "lqi_readings": [10]},
+                {"source_ieee": "0xb", "target_ieee": "0xd", "lqi": 60, "lqi_readings": [60]},
             ],
-            "fetched_at": 0,
         }
-        snaps = {s.network: s for s in self.m.z2m.build_snapshots(mesh)}
+        snaps = {
+            s.network: s
+            for s in self.m.z2m.build_snapshots(self._scan({"zigbee2mqtt": main, "zigbee2mqtt_keller": keller}))
+        }
         self.assertEqual(set(snaps), {"zigbee2mqtt/zigbee2mqtt", "zigbee2mqtt/zigbee2mqtt_keller"})
-        main, keller = snaps["zigbee2mqtt/zigbee2mqtt"], snaps["zigbee2mqtt/zigbee2mqtt_keller"]
-        self.assertEqual({n.attrs["ieee"] for n in main.nodes}, {"0xa", "0xb"})
-        self.assertEqual({n.attrs["ieee"] for n in keller.nodes}, {"0xc", "0xd", "0xe"})
-        self.assertEqual(len(main.links), 1)
-        self.assertEqual(len(keller.links), 2)
-        self.assertEqual(main.links[0].metrics.lqi, 90)
+        m, k = snaps["zigbee2mqtt/zigbee2mqtt"], snaps["zigbee2mqtt/zigbee2mqtt_keller"]
+        self.assertEqual({n.attrs["ieee"] for n in m.nodes}, {"0xa", "0xb"})
+        self.assertEqual({n.attrs["ieee"] for n in k.nodes}, {"0xb", "0xc", "0xd"})
+        self.assertEqual(len(m.links), 1)
+        self.assertEqual({(l.source, l.target) for l in k.links}, {("0x0005", "0x0000"), ("0x0009", "0x0005")})
+        self.assertEqual({n.key: n.device_id for n in k.nodes}["0x0009"], "d-b")
+
+    def test_stale_copy_without_links_is_left_out(self) -> None:
+        main = {
+            "nodes": [
+                {"ieee": "0xa", "type": "Coordinator", "nwk": 0},
+                {"ieee": "0xb", "type": "Router", "nwk": 5, "device_id": "d-b"},
+            ],
+            "links": [],
+        }
+        keller = {
+            "nodes": [
+                {"ieee": "0xc", "type": "Coordinator", "nwk": 0},
+                {"ieee": "0xb", "type": "Router", "nwk": 9, "device_id": "d-b"},
+            ],
+            "links": [{"source_ieee": "0xb", "target_ieee": "0xc", "lqi": 60, "lqi_readings": [60]}],
+        }
+        snaps = {s.network: s for s in self.m.z2m.build_snapshots(self._scan({"main": main, "keller": keller}))}
+        self.assertEqual({n.attrs["ieee"] for n in snaps["zigbee2mqtt/main"].nodes}, {"0xa"})
+        self.assertEqual({n.attrs["ieee"] for n in snaps["zigbee2mqtt/keller"].nodes}, {"0xb", "0xc"})
+
+    def test_device_linked_nowhere_is_kept_once(self) -> None:
+        # A sleepy end device in both databases with no links anywhere stays
+        # visible, in the first instance only.
+        a = {"nodes": [{"ieee": "0xa", "type": "Coordinator", "nwk": 0}, {"ieee": "0xs", "type": "EndDevice", "nwk": 3}], "links": []}
+        b = {"nodes": [{"ieee": "0xb", "type": "Coordinator", "nwk": 0}, {"ieee": "0xs", "type": "EndDevice", "nwk": 4}], "links": []}
+        snaps = {s.network: s for s in self.m.z2m.build_snapshots(self._scan({"a": a, "b": b}))}
+        self.assertIn("0xs", {n.attrs["ieee"] for n in snaps["zigbee2mqtt/a"].nodes})
+        self.assertNotIn("0xs", {n.attrs["ieee"] for n in snaps["zigbee2mqtt/b"].nodes})
 
     def test_single_named_instance_keeps_plain_network(self) -> None:
-        mesh = {"nodes": [{"ieee": "0xa", "type": "Coordinator", "nwk": 0, "base_topic": "z2m"}], "links": []}
-        [snap] = self.m.z2m.build_snapshots(mesh)
+        scan = self._scan({"z2m": {"nodes": [{"ieee": "0xa", "type": "Coordinator", "nwk": 0}], "links": []}})
+        [snap] = self.m.z2m.build_snapshots(scan)
         self.assertEqual(snap.network, "zigbee2mqtt")
+
+    def test_failed_instance_keeps_last_good_snapshot(self) -> None:
+        good = {"nodes": [{"ieee": "0xa", "type": "Coordinator", "nwk": 0}], "links": []}
+        other = {"nodes": [{"ieee": "0xb", "type": "Coordinator", "nwk": 0}], "links": []}
+        first = {s.network: s for s in self.m.z2m.build_snapshots(self._scan({"a": good, "b": other}))}
+        # b times out on the next scan: a is renewed, b keeps its last data
+        # under the same name, with a note, and a's name does not change.
+        later = self.m.z2m.build_snapshots(self._scan({"a": good}, failed=["b"], fetched_at=60), first)
+        by_net = {s.network: s for s in later}
+        self.assertEqual(set(by_net), {"zigbee2mqtt/a", "zigbee2mqtt/b"})
+        self.assertEqual(by_net["zigbee2mqtt/a"].errors, [])
+        b = by_net["zigbee2mqtt/b"]
+        self.assertEqual(len(b.nodes), 1)
+        self.assertEqual(b.captured_at, "1970-01-01T00:00:00+00:00")
+        self.assertIn("failed", b.errors[0])
+        self.assertEqual(first["zigbee2mqtt/b"].errors, [])  # not mutated
+        # Nothing to keep: an empty snapshot that says why.
+        [only_b] = [s for s in self.m.z2m.build_snapshots(self._scan({"a": good}, failed=["b"])) if s.network.endswith("/b")]
+        self.assertEqual((only_b.nodes, len(only_b.errors)), ([], 1))
+        # Still failing next time: an empty earlier failure is not "last good data".
+        [again] = [
+            s
+            for s in self.m.z2m.build_snapshots(self._scan({"a": good}, failed=["b"]), {only_b.network: only_b})
+            if s.network.endswith("/b")
+        ]
+        self.assertNotIn("last good", again.errors[0])
+
+    def test_changed_topics_are_flagged(self) -> None:
+        good = {"nodes": [{"ieee": "0xa", "type": "Coordinator", "nwk": 0}], "links": []}
+        [snap] = self.m.z2m.build_snapshots(self._scan({"zigbee2mqtt": good}), None, ["zigbee2mqtt", "keller"])
+        self.assertIn("changed", snap.errors[-1])
+        [same] = self.m.z2m.build_snapshots(self._scan({"zigbee2mqtt": good}), None, ["zigbee2mqtt"])
+        self.assertEqual(same.errors, [])
+        # Reordering the same topics is not a change.
+        both = self._scan({"a": good, "b": good})
+        self.assertTrue(all(not s.errors for s in self.m.z2m.build_snapshots(both, None, ["b", "a"])))
+
+    def test_shared_nwk_within_an_instance_stays_two_nodes(self) -> None:
+        instance = {
+            "nodes": [
+                {"ieee": "0xold", "type": "Router", "nwk": 7},
+                {"ieee": "0xnew", "type": "Router", "nwk": 7},
+            ],
+            "links": [],
+        }
+        [snap] = self.m.z2m.build_snapshots(self._scan({"z": instance}))
+        self.assertEqual({n.key for n in snap.nodes}, {"0x0007", "0xnew"})
 
     def test_periodic_run_never_scans(self) -> None:
         zigbee_mesh = self.m.zigbee_mesh
         hass = SimpleNamespace(config=SimpleNamespace(components={"mqtt"}))
         with (
             mock.patch.object(zigbee_mesh, "_build_ieee_to_device_id_map", return_value={"0xa": "d"}),
-            mock.patch.object(zigbee_mesh, "get_cached_network_map", return_value=None) as cached,
+            mock.patch.object(zigbee_mesh, "get_cached_instances", return_value=None) as cached,
             mock.patch.object(zigbee_mesh, "async_get_network_map") as scan,
+            mock.patch.object(self.m.store, "async_get_store", return_value=None),
         ):
             self.assertEqual(asyncio.run(self.m.z2m.async_get_snapshots(hass, periodic=True)), [])
         cached.assert_called_once()
         scan.assert_not_called()
+
+    def test_provider_reuses_stored_snapshot_for_failed_instance(self) -> None:
+        zigbee_mesh = self.m.zigbee_mesh
+        hass = SimpleNamespace(config=SimpleNamespace(components={"mqtt"}))
+        good = {"nodes": [{"ieee": "0xa", "type": "Coordinator", "nwk": 0}], "links": []}
+        other = {"nodes": [{"ieee": "0xb", "type": "Coordinator", "nwk": 0}], "links": []}
+        stored = self.m.z2m.build_snapshots(self._scan({"a": good, "b": other}))
+        # Another provider's snapshot is never borrowed.
+        foreign = self.m.model.LinkSnapshot(layer="zigbee", network="zigbee2mqtt/b", provider="zha", captured_at="t")
+        store = SimpleNamespace(snapshots=lambda layer=None, network=None: [foreign, *stored])
+        storage = __import__(f"{links_harness.PACKAGE}.storage", fromlist=["x"])
+        with (
+            mock.patch.object(zigbee_mesh, "_build_ieee_to_device_id_map", return_value={"0xa": "d"}),
+            mock.patch.object(zigbee_mesh, "get_cached_instances", return_value=self._scan({"a": good}, failed=["b"])),
+            mock.patch.object(self.m.store, "async_get_store", return_value=store),
+            mock.patch.object(storage, "async_get_settings", mock.AsyncMock(return_value={"zigbee_base_topics": ["a", "b"]})),
+        ):
+            snaps = asyncio.run(self.m.z2m.async_get_snapshots(hass, periodic=True))
+        b = {s.network: s for s in snaps}["zigbee2mqtt/b"]
+        self.assertEqual((b.provider, len(b.nodes), len(b.errors)), ("z2m", 1, 1))
+
+    def test_restart_keeps_stored_snapshots(self) -> None:
+        # The mesh cache is empty after a restart; the first periodic refresh
+        # must not drop what the store persisted.
+        links_harness.FakeStore.files.clear()
+        zigbee_mesh = self.m.zigbee_mesh
+        hass = SimpleNamespace(data={}, config=SimpleNamespace(components={"mqtt"}))
+        good = {"nodes": [{"ieee": "0xa", "type": "Coordinator", "nwk": 0}], "links": []}
+        other = {"nodes": [{"ieee": "0xb", "type": "Coordinator", "nwk": 0}], "links": []}
+        scans = [self._scan({"a": good, "b": other}), None]
+        provider = self.m.store.Provider("z2m", "zigbee", self.m.z2m.async_get_snapshots)
+        storage = __import__(f"{links_harness.PACKAGE}.storage", fromlist=["x"])
+
+        async def run():
+            store = self.m.store.LinkStore(hass, [provider])
+            with (
+                mock.patch.object(zigbee_mesh, "_build_ieee_to_device_id_map", return_value={"0xa": "d"}),
+                mock.patch.object(zigbee_mesh, "get_cached_instances", side_effect=lambda h: scans.pop(0)),
+                mock.patch.object(self.m.store, "async_get_store", return_value=store),
+                mock.patch.object(storage, "async_get_settings", mock.AsyncMock(return_value={"zigbee_base_topics": ["a", "b"]})),
+            ):
+                await store.async_refresh(periodic=True)
+                await store.async_refresh(periodic=True)  # after "restart": no cache
+            return store.snapshots()
+
+        snaps = asyncio.run(run())
+        self.assertEqual([s.network for s in snaps], ["zigbee2mqtt/a", "zigbee2mqtt/b"])
+        self.assertTrue(all(len(s.nodes) == 1 for s in snaps))
+        self.assertTrue(all(len(s.errors) == 1 and "since Home Assistant started" in s.errors[0] for s in snaps))
+
+    def test_mqtt_down_keeps_stored_snapshots(self) -> None:
+        zigbee_mesh = self.m.zigbee_mesh
+        hass = SimpleNamespace(config=SimpleNamespace(components=set()))
+        good = {"nodes": [{"ieee": "0xa", "type": "Coordinator", "nwk": 0}], "links": []}
+        [stored] = self.m.z2m.build_snapshots(self._scan({"zigbee2mqtt": good}))
+        stored.errors = ["old note"]
+        empty = self.m.model.LinkSnapshot(layer="zigbee", network="z2m", provider="z2m", captured_at="t", errors=["x"])
+        store = SimpleNamespace(snapshots=lambda layer=None, network=None: [stored, empty])
+        with (
+            mock.patch.object(zigbee_mesh, "_build_ieee_to_device_id_map", return_value={"0xa": "d"}),
+            mock.patch.object(zigbee_mesh, "get_cached_instances") as cached,
+            mock.patch.object(self.m.store, "async_get_store", return_value=store),
+        ):
+            [snap] = asyncio.run(self.m.z2m.async_get_snapshots(hass, periodic=True))
+        cached.assert_not_called()
+        # The node-less placeholder is dropped; old notes give way to one.
+        self.assertEqual((snap.network, len(snap.nodes), len(snap.errors)), ("zigbee2mqtt", 1, 1))
+        self.assertIn("MQTT is not loaded", snap.errors[0])
+        self.assertEqual(stored.errors, ["old note"])
 
     def test_mqtt_without_z2m_devices_never_asks(self) -> None:
         zigbee_mesh = self.m.zigbee_mesh

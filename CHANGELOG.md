@@ -4,7 +4,13 @@ Notes for each release are also on the [releases page](https://github.com/Gremin
 
 ## Fork changes
 
-This is the `next` branch of a fork (cb2206/ha-spatial-context): upstream **1.0.1-beta.5** plus the features below. Everything the fork offered upstream earlier (the review fixes, UniFi client data, the version notice, the plan background, bulk place, rooms from areas, walls from rooms, PDF/SVG/camera backgrounds) is now upstream's version.
+This is the `next` branch of a fork (cb2206/ha-spatial-context): upstream **1.0.1-beta.6** plus the features below. Everything the fork offered upstream earlier (the review fixes, UniFi client data, the version notice, the plan background, bulk place, rooms from areas, walls from rooms, PDF/SVG/camera backgrounds) is now upstream's version.
+
+1.0.1-fork.12 (restart needed): rebased onto upstream 1.0.1-beta.6.
+
+- Several Zigbee2MQTT instances (upstream's new base topics setting, #82): the link store keeps one snapshot per instance (`zigbee2mqtt/<base topic>`), because short network addresses are only unique within one instance. A single instance keeps the plain `zigbee2mqtt` network, so nothing changes for it. An instance whose scan failed keeps its last good snapshot with an error note, and the snapshots say so when the base topics changed since the last scan. Stored Zigbee2MQTT snapshots now survive a restart, or MQTT being down, until the next scan (they used to be dropped by the first scheduled refresh), marked with when they were captured. A device left in an old instance's database without links is not shown there.
+- Zigbee2MQTT links in the link store now give a parent direction when one end is an end device, so the far-parent finding works for Zigbee2MQTT homes too.
+- A panel cached from before this version no longer resets the Zigbee2MQTT base topics when it saves settings.
 
 1.0.1-fork.11 (restart needed):
 
